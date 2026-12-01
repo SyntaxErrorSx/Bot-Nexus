@@ -9078,6 +9078,8 @@ HELP_CATEGORIES["studio"] = {"label": "✨ Studio y herramientas", "description"
 setup_ui(bot, build_embed, get_music_state, nexus_group)
 from nexus_updates import setup_updates
 setup_updates(bot, build_embed, config_group, supabase)
+from nexus_campaigns import setup_campaigns
+setup_campaigns(bot, firebase_db, firestore, GUILD_ID)
 HELP_CATEGORIES["updates"] = {"label": "NexusMusic · APK", "description": "Versiones y portales oficiales", "commands": [("/config canal-ac", "Canal de avisos de nuevas APK"), ("/config sticker-ac", "Sticker del servidor para avisos"), ("/nexusmusic version", "Historial de versiones y descargas"), ("/info nexusmusic", "Versión y SHA-256 publicados"), ("/web", "Portales oficiales")]}
 
 if __name__ == "__main__":
