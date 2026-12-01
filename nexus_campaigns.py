@@ -1,4 +1,4 @@
-"""NexusMusic: announce active Firestore campaigns in one configured Discord guild."""
+"""NexusMusic: announce active Firestore campaigns in configured Discord guilds."""
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -132,41 +132,59 @@ def positive_id(value):
     return int(value) if value.isdecimal() and len(value) <= 22 and int(value) > 0 else 0
 
 
+def configured_guild_ids(default_guild_id):
+    raw = os.getenv('NEXUSMUSIC_PROMO_GUILD_IDS', '').strip()
+    if raw:
+        ids = [positive_id(part) for part in raw.split(',')]
+        if not all(ids):
+            raise ValueError('NEXUSMUSIC_PROMO_GUILD_IDS contiene un ID inválido')
+        return tuple(dict.fromkeys(ids))
+    guild_id = positive_id(os.getenv('NEXUSMUSIC_PROMO_GUILD_ID') or default_guild_id)
+    return (guild_id,) if guild_id else ()
+
+
 def setup_campaigns(bot, db, firestore, default_guild_id):
     """Register an independent on_ready listener without altering other monitors."""
     import discord
-    guild_id = positive_id(os.getenv('NEXUSMUSIC_PROMO_GUILD_ID') or default_guild_id)
+    try:
+        guild_ids = configured_guild_ids(default_guild_id)
+    except ValueError as exc:
+        log.warning('%s; monitor de promociones desactivado.', exc)
+        return
     channel_raw = os.getenv('NEXUSMUSIC_PROMO_CHANNEL_ID', '').strip()
     channel_id = positive_id(channel_raw)
-    if not db or db.project != PROJECT or not guild_id or (channel_raw and not channel_id):
+    if not db or db.project != PROJECT or not guild_ids or (channel_raw and not channel_id):
         log.warning('Promociones NexusMusic desactivadas: comprobar Firebase, proyecto, GUILD_ID y canal opcional.')
         return
     store = ReceiptStore(db, firestore.transactional)
     delivered = set()
     pending = {}  # sent but receipt not yet committed; never send again in this process
 
-    async def tick():
+    async def tick_guild(guild_id, c):
         now = datetime.now(timezone.utc)
-        for key, (token, msg) in list(pending.items()):
-            confirmed = await asyncio.to_thread(store.finish, guild_id, key, token, now, msg)
+        for (gid, key), (token, msg) in list(pending.items()):
+            if gid != guild_id:
+                continue
+            confirmed = await asyncio.to_thread(store.finish, gid, key, token, now, msg)
             if not confirmed:
                 log.warning('Promoción NexusMusic: confirmación de recibo no disponible; no se repite en esta sesión.')
-            delivered.add(key)
-            pending.pop(key, None)
-        c = active_campaign(await asyncio.to_thread(store.read_campaign), now)
-        if not c or c.key in delivered:
+            delivered.add((gid, key))
+            pending.pop((gid, key), None)
+        if not c or (guild_id, c.key) in delivered:
             return
         guild = bot.get_guild(guild_id)
         if guild is None:
-            log.warning('Promociones NexusMusic: el bot no encuentra el servidor configurado.')
+            log.warning('Promociones NexusMusic: servidor %s no disponible.', guild_id)
             return
-        ch = select_channel(guild, channel_id)
+        # Discord channel IDs are global: use the explicit channel only in its own guild.
+        explicit = channel_id if len(guild_ids) == 1 or guild.get_channel(channel_id) is not None else 0
+        ch = select_channel(guild, explicit)
         if ch is None:
-            log.warning('Promociones NexusMusic: no hay canal adecuado con permisos; revisar configuración.')
+            log.warning('Promociones NexusMusic: servidor %s sin canal adecuado.', guild_id)
             return
         state, token = await asyncio.to_thread(store.claim, guild_id, c.key, now)
         if state == 'sent':
-            delivered.add(c.key)
+            delivered.add((guild_id, c.key))
             return
         if state != 'claimed':
             return
@@ -190,16 +208,27 @@ def setup_campaigns(bot, db, firestore, default_guild_id):
         except Exception:
             await asyncio.to_thread(store.finish, guild_id, c.key, token, datetime.now(timezone.utc))
             raise
-        pending[c.key] = (token, msg)
+        pending[(guild_id, c.key)] = (token, msg)
         confirmed = await asyncio.to_thread(store.finish, guild_id, c.key, token, datetime.now(timezone.utc), msg)
         if not confirmed:
             log.warning('Promoción NexusMusic: recibo no confirmado; no se repite en esta sesión.')
-        delivered.add(c.key)
-        pending.pop(c.key, None)
+        delivered.add((guild_id, c.key))
+        pending.pop((guild_id, c.key), None)
         print(f'✅ Promoción NexusMusic enviada: guild={guild_id} canal={ch.id} mensaje={msg.id}', flush=True)
 
+    async def tick():
+        c = active_campaign(await asyncio.to_thread(store.read_campaign), datetime.now(timezone.utc))
+        async def isolated(guild_id):
+            try:
+                await tick_guild(guild_id, c)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning('Promoción NexusMusic pendiente en servidor %s (%s); se reintentará.', guild_id, type(exc).__name__)
+        await asyncio.gather(*(isolated(gid) for gid in guild_ids))
+
     async def monitor():
-        print(f'✅ Monitor promociones NexusMusic activo (cada {POLL_SECONDS} segundos).', flush=True)
+        print(f'✅ Monitor promociones NexusMusic activo (cada {POLL_SECONDS} segundos; servidores={guild_ids}).', flush=True)
         while not bot.is_closed():
             try:
                 await bot.wait_until_ready()
