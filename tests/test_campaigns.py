@@ -1,7 +1,8 @@
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from nexus_campaigns import active_campaign, select_channel, price_lines, ReceiptStore, positive_id
+from nexus_campaigns import active_campaign, select_channel, price_lines, ReceiptStore, positive_id, configured_guild_ids
 
 NOW = datetime(2026, 11, 30, tzinfo=timezone.utc)
 DATA = dict(title='Oferta especial Navidad', enabled=True, proDiscount=5, premiumDiscount=10, endsAt=NOW+timedelta(days=15))
@@ -50,6 +51,18 @@ class CampaignTests(unittest.TestCase):
         a,b=Channel(1,'general'),Channel(2,'ofertas',public=False);self.assertIs(select_channel(guild(a,b),2),b);self.assertIsNone(select_channel(guild(a,b),9))
     def test_embed_permission(self): self.assertIsNone(select_channel(guild(Channel(1,'general',embed=False))))
     def test_id(self): self.assertEqual(positive_id('123'),123);self.assertEqual(positive_id('abc'),0)
+    def test_multiple_guilds(self):
+        with patch.dict('os.environ', {'NEXUSMUSIC_PROMO_GUILD_IDS':'123, 456,123','NEXUSMUSIC_PROMO_GUILD_ID':'999'}, clear=True):
+            self.assertEqual(configured_guild_ids(777), (123,456))
+    def test_legacy_guild(self):
+        with patch.dict('os.environ', {'NEXUSMUSIC_PROMO_GUILD_ID':'999'}, clear=True):
+            self.assertEqual(configured_guild_ids(777), (999,))
+        with patch.dict('os.environ', {}, clear=True):
+            self.assertEqual(configured_guild_ids(777), (777,))
+    def test_invalid_guild_list(self):
+        for raw in ('123,abc','123,','0,456'):
+            with patch.dict('os.environ', {'NEXUSMUSIC_PROMO_GUILD_IDS':raw}, clear=True):
+                with self.assertRaises(ValueError): configured_guild_ids(777)
     def test_persistent_receipt(self):
         db=DB();s=ReceiptStore(db,lambda f:f);state,token=s.claim(7,'k',NOW);self.assertEqual(state,'claimed');self.assertEqual(s.claim(7,'k',NOW)[0],'busy');self.assertTrue(s.finish(7,'k',token,NOW,SimpleNamespace(id=11,channel=SimpleNamespace(id=12))));self.assertEqual(ReceiptStore(db,lambda f:f).claim(7,'k',NOW+timedelta(days=1))[0],'sent');self.assertEqual(s.claim(8,'k',NOW)[0],'claimed')
     def test_retry_lease(self):
