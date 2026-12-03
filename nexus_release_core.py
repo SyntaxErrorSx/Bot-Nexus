@@ -6,7 +6,7 @@ REPO = 'santhiagocaro05-debug/Nexus-Update'
 RELEASES_URL = f'https://api.github.com/repos/{REPO}/releases'
 MANIFEST_URL = f'https://raw.githubusercontent.com/{REPO}/main/version.json'
 REPO_URL = f'https://github.com/{REPO}/releases'
-WEBS = [('NexusMusic','https://nexusmusicx.vercel.app'),('NexusForgex','https://nexusforgex.vercel.app')]
+WEBS = [('NexusMusic','https://nexusmusic.cloud'),('NexusForgex','https://nexusforgex.vercel.app')]
 
 def apk_url(url):
     if not isinstance(url,str): return None

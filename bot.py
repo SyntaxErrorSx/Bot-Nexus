@@ -7560,6 +7560,10 @@ async def on_message(message: discord.Message):
                         except (discord.Forbidden, discord.HTTPException):
                             pass
 
+    # Nex se ejecuta después de la moderación y el XP existentes.
+    if message.guild and not message.content.startswith('!'):
+        if await nex_music_ai.message(message):
+            return
     # Procesar comandos normalmente
     await bot.process_commands(message)
 
@@ -9081,6 +9085,10 @@ setup_updates(bot, build_embed, config_group, supabase)
 from nexus_campaigns import setup_campaigns
 setup_campaigns(bot, firebase_db, firestore, GUILD_ID)
 HELP_CATEGORIES["updates"] = {"label": "NexusMusic · APK", "description": "Versiones y portales oficiales", "commands": [("/config canal-ac", "Canal de avisos de nuevas APK"), ("/config sticker-ac", "Sticker del servidor para avisos"), ("/nexusmusic version", "Historial de versiones y descargas"), ("/info nexusmusic", "Versión y SHA-256 publicados"), ("/web", "Portales oficiales")]}
+
+from nexus_music_ai import install as install_nex_music_ai
+nex_music_ai = install_nex_music_ai(bot, Config.OWNER_ID, supabase, build_embed, nexus_group)
+HELP_CATEGORIES["nex_ai"] = {"label": "Nex · IA musical", "description": "Asistente musical y consultas generales.", "commands": [("/nexus nex preguntar", "Pregunta a Nex"), ("/nexus nex buscar", "Busca canciones"), ("/nexus nex investigar", "Consulta fuentes externas")]}
 
 if __name__ == "__main__":
     if not TOKEN:
