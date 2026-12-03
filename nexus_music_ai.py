@@ -14,6 +14,7 @@ from discord import app_commands
 from nexus_music_ai_core import SITE, PROVIDERS, VIDEO, SPOTIFY, triggered, intent, links, contains_secret, clean_answer
 from nexus_updates import Feed
 from nexus_ui import banner
+from nexus_appearance import materialize, file_banner, url_banner, text_parts, MAX_BYTES
 
 LOG = logging.getLogger(__name__)
 NAMES = {'off':'Desactivada','gemini':'Google Gemini','openrouter':'OpenRouter','nexus':'Nexus API Plus'}
@@ -117,22 +118,54 @@ class Nex:
         self.bot=bot; self.owner=owner; self.client=client; self.build=build; self.feed=Feed()
         self.provider=None; self.lock=asyncio.Lock(); self.last=OrderedDict(); self.running=0; self.cache=OrderedDict()
         self.path=Path('nex_ai_settings.json')
+        self.response_format='embed';self.appearance_loaded=False;self.banner_mode='default'
 
-    def _load(self):
-        if self.client:
-            # Bot ID is a dedicated non-guild snowflake; existing config table uses guild_id.
-            d=self.client.get_guild_data('config', self.bot.user.id) or {}
-        elif self.path.exists():d=json.loads(self.path.read_text(encoding='utf-8'))
-        else:d={}
-        p=d.get('nex_ai_provider','off')
-        return p if p in PROVIDERS else 'off'
-
-    def _save(self,p):
+    def _read_settings(self):
         if self.client:
             d=self.client.get_guild_data('config',self.bot.user.id) or {}
-            self.client.set_guild_data('config',self.bot.user.id,dict(d,nex_ai_provider=p))
+        elif self.path.exists():d=json.loads(self.path.read_text(encoding='utf-8'))
+        else:d={}
+        if not isinstance(d,dict):raise ValueError('Configuración inválida')
+        return d
+
+    def _load(self):
+        p=self._read_settings().get('nex_ai_provider','off')
+        return p if p in PROVIDERS else 'off'
+
+    def _write_settings(self,patch):
+        d=self._read_settings();d.update(patch)
+        if self.client:self.client.set_guild_data('config',self.bot.user.id,d)
         else:
-            tmp=self.path.with_suffix('.tmp');tmp.write_text(json.dumps({'nex_ai_provider':p}),encoding='utf-8');tmp.replace(self.path)
+            tmp=self.path.with_suffix('.tmp');tmp.write_text(json.dumps(d),encoding='utf-8');tmp.replace(self.path)
+
+    def _save(self,p):
+        self._write_settings({'nex_ai_provider':p})
+
+    async def load_appearance(self):
+        from nexus_ui import set_command_banner
+        async with self.lock:
+            d=await asyncio.to_thread(self._read_settings)
+            f=d.get('nex_ai_format','embed')
+            self.response_format=f if f in ('embed','text') else 'embed'
+            try:prepared=await asyncio.to_thread(materialize,d.get('nexus_command_banner'))
+            except (ValueError,OSError):
+                LOG.warning('Banner guardado inválido; se usará el predeterminado sin modificar el registro.')
+                prepared=await asyncio.to_thread(materialize,None)
+            set_command_banner(prepared);self.banner_mode=prepared[0];self.appearance_loaded=True
+
+    async def choose_format(self,actor,fmt):
+        if actor!=self.owner:raise PermissionError('Owner requerido')
+        if fmt not in ('embed','text'):raise ValueError('Formato inválido')
+        async with self.lock:
+            await asyncio.to_thread(self._write_settings,{'nex_ai_format':fmt});self.response_format=fmt
+
+    async def choose_banner(self,actor,value):
+        if actor!=self.owner:raise PermissionError('Owner requerido')
+        from nexus_ui import set_command_banner
+        prepared=await asyncio.to_thread(materialize,value)
+        async with self.lock:
+            await asyncio.to_thread(self._write_settings,{'nexus_command_banner':value})
+            set_command_banner(prepared);self.banner_mode=prepared[0]
 
     async def current(self):
         async with self.lock:
@@ -202,13 +235,45 @@ class Nex:
         elif kind=='research':e.add_field(name='Fuentes',value='No se pudieron recuperar fuentes externas.',inline=False)
         return e,None,'studio'
 
+    async def _send_answer(self,send,e,v=None,kind='info'):
+        # The selected format also applies to help, rate-limit and error replies.
+        if self.response_format=='text':
+            from nexus_ui import text_banner
+            parts=text_parts(e)
+            for part in parts[:-1]:await send(content=part,allowed_mentions=NO_MENTIONS,suppress_embeds=True)
+            text=parts[-1];url,opts=text_banner()
+            kw={'content':text,'allowed_mentions':NO_MENTIONS,'suppress_embeds':not bool(url)}
+            if v:kw['view']=v
+            if url:
+                if len(text)+len(url)+1>2000:
+                    await send(content=text,allowed_mentions=NO_MENTIONS,suppress_embeds=True)
+                    kw['content']=url
+                else:kw['content']=text+'\n'+url
+            try:await send(**kw,**opts)
+            except discord.HTTPException as exc:
+                if not opts or exc.status not in (400,403,413):raise
+                await send(**kw)
+            finally:
+                if 'file' in opts:opts['file'].close()
+            return
+        kw={'embed':e,'allowed_mentions':NO_MENTIONS}
+        if v:kw['view']=v
+        try:opts=banner(e,kind) if not e.image.url else {}
+        except OSError:opts={};e.set_image(url=None)
+        try:await send(**kw,**opts)
+        except discord.HTTPException as exc:
+            if (not opts and not e.image.url) or exc.status not in (400,403,413):raise
+            e.set_image(url=None);await send(**kw)
+        finally:
+            if 'file' in opts:opts['file'].close()
+
     async def deliver(self,user,text,send,forced=None):
         text=text.strip()
-        if not text:return await send(embed=self.embed('Hola, soy Nex','Pregúntame por una canción, un artista, una tarea o la app.'))
-        if len(text)>1500:return await send(embed=self.embed('Consulta demasiado larga','Máximo 1.500 caracteres.'))
+        if not text:return await self._send_answer(send,self.embed('Hola, soy Nex','Pregúntame por una canción, un artista, una tarea o la app.'))
+        if len(text)>1500:return await self._send_answer(send,self.embed('Consulta demasiado larga','Máximo 1.500 caracteres.'))
         now=time.monotonic(); uid=user.id
         if now-self.last.get(uid,-100)<12 or self.running>=3:
-            return await send(embed=self.embed('Espera un momento','Inténtalo en unos segundos.'))
+            return await self._send_answer(send,self.embed('Espera un momento','Inténtalo en unos segundos.'))
         self.last[uid]=now;self.last.move_to_end(uid)
         if len(self.last)>3000:self.last.popitem(last=False)
         self.running+=1
@@ -220,16 +285,7 @@ class Nex:
             except Exception as exc:
                 LOG.warning('Nex: %s',type(exc).__name__)
                 e=self.embed('No pude responder','Revisa la conexión o inténtalo de nuevo.',0xEF5675);v=None;kind='info'
-            kw={'embed':e,'allowed_mentions':NO_MENTIONS}
-            if v:kw['view']=v
-            try:opts=banner(e,kind) if not e.image.url else {}
-            except OSError:opts={};e.set_image(url=None)
-            try:await send(**kw,**opts)
-            except discord.HTTPException:
-                if not opts and not e.image.url:raise
-                e.set_image(url=None);await send(**kw)
-            finally:
-                if 'file' in opts:opts['file'].close()
+            await self._send_answer(send,e,v,kind)
         finally:self.running-=1
 
     async def message(self,message):
@@ -257,13 +313,22 @@ def install(bot,owner,client,build,nexus_group):
         except Exception as exc:
             LOG.warning('Nex config: %s',type(exc).__name__);return await i.followup.send('No pude guardar la configuración. Revisa Supabase o el almacenamiento local.',ephemeral=True)
         await i.followup.send(embed=nex.embed('Proveedor global actualizado',NAMES[proveedor.value]),ephemeral=True)
+    @group.command(name='formato',description='Elegir el formato global de las respuestas de Nex (solo owner)')
+    @app_commands.choices(formato=[app_commands.Choice(name='Embed',value='embed'),app_commands.Choice(name='Texto',value='text')])
+    async def response_format(i:discord.Interaction,formato:app_commands.Choice[str]):
+        if i.user.id!=owner:return await i.response.send_message('Solo el propietario del bot.',ephemeral=True)
+        await i.response.defer(ephemeral=True,thinking=True)
+        try:await nex.choose_format(i.user.id,formato.value)
+        except Exception as exc:
+            LOG.warning('Nex formato: %s',type(exc).__name__);return await i.followup.send('No pude guardar el formato. Revisa Supabase o el almacenamiento.',ephemeral=True)
+        await i.followup.send('Formato global de Nex: **'+formato.name+'**. Se aplica a todos los servidores.',ephemeral=True)
     @group.command(name='estado',description='Consultar la configuración global (solo owner del bot)')
     async def status(i:discord.Interaction):
         if i.user.id!=owner:return await i.response.send_message('Solo el propietario del bot.',ephemeral=True)
         await i.response.defer(ephemeral=True,thinking=True)
         try:p=await nex.current()
         except Exception:return await i.followup.send('No pude leer la configuración guardada.',ephemeral=True)
-        await i.followup.send(embed=nex.embed('Nex · Estado',f'Proveedor: **{NAMES[p]}**\nClave configurada: **{"Sí" if settings(p)[0] else "No"}**'),ephemeral=True)
+        await i.followup.send(embed=nex.embed('Nex · Estado',f'Proveedor: **{NAMES[p]}**\nClave configurada: **{"Sí" if settings(p)[0] else "No"}**\nFormato: **{nex.response_format}**\nBanner: **{nex.banner_mode}**'),ephemeral=True)
     @group.command(name='preguntar',description='Pregunta a Nex sobre música o temas generales')
     async def ask(i:discord.Interaction,pregunta:str):
         await i.response.defer(thinking=True);await nex.deliver(i.user,pregunta,i.followup.send)
@@ -274,4 +339,36 @@ def install(bot,owner,client,build,nexus_group):
     async def investigate(i:discord.Interaction,tema:str):
         await i.response.defer(thinking=True);await nex.deliver(i.user,tema,i.followup.send,'research')
     nexus_group.add_command(group)
+    def banner_group():
+        g=app_commands.Group(name='banner',description='Personalización global de NexusMusic')
+        @g.command(name='comandos',description='Configura el banner de todos los comandos (solo owner)')
+        @app_commands.describe(archivo='Adjunta GIF, PNG, JPG o WebP (máximo 2 MB)',url='URL HTTPS directa a la imagen',accion='Restaurar banner original, quitarlo o ver estado')
+        @app_commands.choices(accion=[app_commands.Choice(name='Restaurar banner navideño',value='default'),app_commands.Choice(name='Sin banner',value='none'),app_commands.Choice(name='Ver banner actual',value='status')])
+        async def commands_banner(i:discord.Interaction,archivo:discord.Attachment|None=None,url:str|None=None,accion:app_commands.Choice[str]|None=None):
+            if i.user.id!=owner:return await i.response.send_message('Solo el propietario del bot.',ephemeral=True)
+            if sum(x is not None for x in (archivo,url,accion))>1:return await i.response.send_message('Elige solo archivo, URL o acción.',ephemeral=True)
+            await i.response.defer(ephemeral=True,thinking=True)
+            try:
+                if archivo is not None:
+                    if not 0<archivo.size<=MAX_BYTES:raise ValueError('El archivo debe pesar como máximo 2 MB.')
+                    value=await asyncio.to_thread(file_banner,await archivo.read())
+                    await nex.choose_banner(i.user.id,value)
+                elif url is not None:await nex.choose_banner(i.user.id,url_banner(url))
+                elif accion and accion.value!='status':await nex.choose_banner(i.user.id,None if accion.value=='default' else {'mode':'none'})
+                else:
+                    await nex.load_appearance()
+            except ValueError as exc:return await i.followup.send(str(exc),ephemeral=True)
+            except Exception as exc:
+                LOG.warning('Banner global: %s',type(exc).__name__);return await i.followup.send('No pude guardar o consultar el banner. Revisa Supabase o el almacenamiento.',ephemeral=True)
+            e=nex.embed('Banner global de comandos','Configuración: **'+{'default':'GIF navideño','none':'Sin banner','url':'Imagen por URL','file':'Archivo personalizado'}.get(nex.banner_mode,nex.banner_mode)+'**. Los banners automáticos de todos los servidores usan esta configuración.')
+            opts=banner(e,'studio')
+            try:await i.followup.send(embed=e,ephemeral=True,allowed_mentions=NO_MENTIONS,**opts)
+            except discord.HTTPException as exc:
+                if not opts or exc.status not in (400,403,413):raise
+                e.set_image(url=None);await i.followup.send(embed=e,ephemeral=True,allowed_mentions=NO_MENTIONS)
+            finally:
+                if 'file' in opts:opts['file'].close()
+        return g
+    nexus_group.add_command(banner_group())
+    nex.banner_group=banner_group
     return nex

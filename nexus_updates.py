@@ -10,7 +10,7 @@ import aiohttp
 import discord
 from discord import app_commands
 from nexus_release_core import manifest, releases, RELEASES_URL, MANIFEST_URL, REPO_URL, WEBS, manifest_release, manifest_action, mark_manifest
-from nexus_ui import banner, animated, set_style_context
+from nexus_ui import banner, animated, set_style_context, send_styled
 from nexus_supabase import SUPABASE_URL
 from urllib.parse import urlsplit
 
@@ -232,7 +232,7 @@ def setup_updates(bot,build_embed,config_group,client):
             if store.invalid_cloud: lines.append('**Supabase:** variables incompletas o inválidas.')
             lines.append(await check_feed())
         e=make('Diagnóstico de actualizaciones','\n'.join(lines)+'\n\n*Prueba de lectura; no modifica registros ni muestra claves.*')
-        await i.followup.send(embed=e,ephemeral=True,allowed_mentions=NO_MENTIONS)
+        await send_styled(i.followup.send,embed=e,ephemeral=True,allowed_mentions=NO_MENTIONS)
     @config_group.command(name='sticker-ac',description='Configura un sticker de este servidor para los avisos APK')
     @app_commands.guild_only()
     @app_commands.checks.has_permissions(manage_guild=True)

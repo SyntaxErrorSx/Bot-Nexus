@@ -2434,9 +2434,19 @@ async def on_ready():
     except (discord.HTTPException, AttributeError):
         bot.nexus_app_emojis = []
     try:
+        await nex_music_ai.load_appearance()
+    except Exception as exc:
+        print(f"⚠️ Apariencia global: {type(exc).__name__}. Se conserva el banner incluido; no se sobrescriben los ajustes guardados.")
+    try:
         if GUILD_ID:
             guild_obj = discord.Object(id=int(GUILD_ID))
             bot.tree.copy_global_to(guild=guild_obj)
+            # Discord allows 100 top-level chat-input commands per scope.
+            # All global commands remain available; only omit a redundant guild copy.
+            if bot.tree.get_command('banner') is None:
+                if len(bot.tree.get_commands(guild=guild_obj,type=discord.AppCommandType.chat_input))>=100:
+                    bot.tree.remove_command('web',guild=guild_obj)
+                bot.tree.add_command(nex_music_ai.banner_group(),guild=guild_obj,override=True)
             synced = await bot.tree.sync(guild=guild_obj)
             print(f"✅ Sincronizados {len(synced)} comandos slash en el servidor {GUILD_ID} (instantáneo).")
         else:
@@ -2448,6 +2458,16 @@ async def on_ready():
     if GUILD_ID:
         try: await bot.tree.sync()
         except Exception as exc: print(f'Error sincronizando globalmente: {exc}')
+    elif bot.tree.get_command('banner') is None:
+        # Avoid overwriting pre-existing guild commands outside the configured sync guild.
+        home=next((g for g in bot.guilds if g.owner_id==Config.OWNER_ID),None)
+        if home:
+            try:
+                remote=await bot.tree.fetch_commands(guild=home)
+                if all(c.name=='banner' for c in remote):
+                    bot.tree.add_command(nex_music_ai.banner_group(),guild=home,override=True)
+                    await bot.tree.sync(guild=home)
+            except Exception as exc:print(f'Alias /banner: {type(exc).__name__}; usa /nexus banner comandos.')
 
     # Registrar vistas persistentes (botones que sobreviven a un reinicio)
     try:
@@ -9088,6 +9108,8 @@ HELP_CATEGORIES["updates"] = {"label": "NexusMusic · APK", "description": "Vers
 
 from nexus_music_ai import install as install_nex_music_ai
 nex_music_ai = install_nex_music_ai(bot, Config.OWNER_ID, supabase, build_embed, nexus_group)
+if len(bot.tree.get_commands(type=discord.AppCommandType.chat_input))<100:
+    bot.tree.add_command(nex_music_ai.banner_group())
 HELP_CATEGORIES["nex_ai"] = {"label": "Nex · IA musical", "description": "Asistente musical y consultas generales.", "commands": [("/nexus nex preguntar", "Pregunta a Nex"), ("/nexus nex buscar", "Busca canciones"), ("/nexus nex investigar", "Consulta fuentes externas")]}
 
 if __name__ == "__main__":

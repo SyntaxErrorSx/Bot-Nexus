@@ -5,6 +5,7 @@ import re
 import json
 import io
 import contextvars
+from nexus_appearance import materialize
 import discord
 from discord import app_commands
 
@@ -25,21 +26,43 @@ class NexusTree(app_commands.CommandTree):
         opts=data.get('options') or []
         while opts and opts[0].get('type') in (1,2):
             name+=' '+opts[0].get('name',''); opts=opts[0].get('options') or []
-        COMMAND_SCOPE.set(name)
+        COMMAND_SCOPE.set(name if interaction.type==discord.InteractionType.application_command else '')
         return True
 
 
+# One bot-wide setting, cached as immutable bytes; no reads per message.
+try:
+    COMMAND_BANNER = materialize(None)
+except OSError:
+    COMMAND_BANNER = ('legacy',None,None,None)
+
+def set_command_banner(prepared):
+    global COMMAND_BANNER
+    COMMAND_BANNER=prepared
+
 def banner(embed, kind):
-    """Return a fresh attachment, or use an optional hosted GIF."""
-    url = os.getenv(f'NEXUS_BANNER_{kind.upper()}_URL', '').strip()
-    if url.startswith(('https://', 'http://')):
-        embed.set_image(url=url)
-        return {}
-    path = ASSETS / f'{kind}.gif'
+    mode,url,raw,filename=COMMAND_BANNER
+    if mode=='none':return {}
+    if mode=='url':
+        embed.set_image(url=url);return {}
+    if raw is not None:
+        embed.set_image(url='attachment://'+filename)
+        return {'file':discord.File(io.BytesIO(raw),filename=filename)}
+    # Only used if the bundled asset is absent.
+    url=os.getenv(f'NEXUS_BANNER_{kind.upper()}_URL','').strip()
+    if url.startswith(('https://','http://')):
+        embed.set_image(url=url);return {}
+    path=ASSETS / f'{kind}.gif'
     if path.is_file():
         embed.set_image(url=f'attachment://{path.name}')
-        return {'file': discord.File(path, filename=path.name)}
+        return {'file':discord.File(path,filename=path.name)}
     return {}
+
+def text_banner():
+    mode,url,raw,filename=COMMAND_BANNER
+    if raw is not None:return '',{'file':discord.File(io.BytesIO(raw),filename=filename)}
+    return (url or ''),{}
+
 
 EMOJI_NAMES={
     'checkmark':('nexus_success','checkmark','check','success','verify'),
@@ -103,6 +126,7 @@ async def send_styled(send,*args,**kwargs):
     guild=getattr(target,'guild',None) or getattr(interaction,'guild',None) or STYLE.get()[1]
     channel=getattr(interaction,'channel',None) or (target if hasattr(target,'permissions_for') else None)
     if channel is None and getattr(target,'type',None)==discord.WebhookType.application: channel=CHANNEL_SCOPE.get()
+    generated=None
     e=kwargs.get('embed')
     if isinstance(e,discord.Embed):
         e=e.copy(); kwargs['embed']=e
@@ -111,9 +135,20 @@ async def send_styled(send,*args,**kwargs):
             kind=COMMAND_ART.get(COMMAND_SCOPE.get())
             if not kind:
                 title=(e.title or '').casefold(); kind=next((k for k,words in ART_TITLES if any(w in title for w in words)),None)
-            if kind and (not channel or not guild or not guild.me or not hasattr(channel,'permissions_for') or channel.permissions_for(guild.me).attach_files):
-                kwargs.update(banner(e,kind))
-    return await send(*args,**kwargs)
+            if COMMAND_SCOPE.get(): kind=kind or 'studio'
+            if kind and (COMMAND_BANNER[0]=='url' or not channel or not guild or not guild.me or not hasattr(channel,'permissions_for') or channel.permissions_for(guild.me).attach_files):
+                opts=banner(e,kind);generated=opts.get('file');kwargs.update(opts)
+    try:
+        return await send(*args,**kwargs)
+    except discord.HTTPException as exc:
+        # An explicitly rejected automatic attachment must not prevent the command reply.
+        if generated is None or exc.status not in (400,403,413):raise
+        kwargs.pop('file',None);e.set_image(url=None)
+        return await send(*args,**kwargs)
+    finally:
+        # Only close attachments created by this wrapper; callers own their files.
+        if generated is not None:
+            generated.close()
 
 class StudioText(discord.ui.Modal, title='Nexus Studio · Contenido'):
     heading = discord.ui.TextInput(label='Título', max_length=256, required=False)
@@ -244,7 +279,7 @@ def setup_ui(bot, build_embed, get_state, nexus_group):
         if not interaction.guild: return await interaction.response.send_message('Usa este comando en un servidor.', ephemeral=True)
         s = get_state(interaction.guild_id); vc = s.voice_client
         e = build_embed(title='✦ Diagnóstico musical', description='> Estado actual de este servidor.', fields=[('Conexión', 'Activa' if vc and vc.is_connected() else 'Desconectada', True),('Cola', str(len(s.queue)),True),('Reproductor','Pausa' if s.is_paused else 'Activo' if s.is_playing() else 'Inactivo',True),('Latencia Gateway', f'{bot.latency*1000:.0f} ms',True)], color=0xD92138)
-        await interaction.response.send_message(embed=e, ephemeral=True)
+        await send_styled(interaction.response.send_message,embed=e,ephemeral=True)
 
     @nexus_group.command(name='cola-limpiar', description='Elimina las canciones pendientes sin detener la actual.')
     async def clear_queue(interaction: discord.Interaction):
@@ -253,14 +288,14 @@ def setup_ui(bot, build_embed, get_state, nexus_group):
         if not voice or not s.voice_client or voice.channel != s.voice_client.channel:
             return await interaction.response.send_message('Únete al mismo canal de voz del bot.', ephemeral=True)
         count = len(s.queue); s.queue.clear()
-        await interaction.response.send_message(embed=build_embed(title='✦ Cola limpia', description=f'Se quitaron **{count}** canciones pendientes. La actual continúa.'), ephemeral=True)
+        await send_styled(interaction.response.send_message,embed=build_embed(title='✦ Cola limpia', description=f'Se quitaron **{count}** canciones pendientes. La actual continúa.'), ephemeral=True)
 
     @nexus_group.command(name='comandos', description='Busca comandos disponibles por nombre o descripción.')
     async def command_search(interaction: discord.Interaction, buscar: str):
         q = buscar.casefold().strip()
         matches = [c for c in bot.tree.walk_commands() if isinstance(c, app_commands.Command) and q in (c.qualified_name+' '+c.description).casefold()]
         lines = [f'**`/{c.qualified_name}`** — {c.description}' for c in matches[:15]]
-        await interaction.response.send_message(embed=build_embed(title='✦ Explorador de comandos', description='\n'.join(lines)[:4000] or 'No se encontraron coincidencias.', footer=f'{len(matches)} coincidencias · máximo 15 visibles'), ephemeral=True)
+        await send_styled(interaction.response.send_message,embed=build_embed(title='✦ Explorador de comandos', description='\n'.join(lines)[:4000] or 'No se encontraron coincidencias.', footer=f'{len(matches)} coincidencias · máximo 15 visibles'), ephemeral=True)
 
     @bot.listen('on_guild_join')
     async def owner_welcome(guild):
